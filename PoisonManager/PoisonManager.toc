@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Poison Manager
+## Notes: Pick a poison for each weapon, click one icon to apply them one at a time, and craft them from Poisons when your bags run out.
+## Author: You
+## Version: 1.0
+## SavedVariablesPerCharacter: PoisonManagerDB
+
+PoisonManager.lua

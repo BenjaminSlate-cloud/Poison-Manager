@@ -1,0 +1,8 @@
+Poison Manager - prompts used to build this addon with Claude
+=============================================================
+
+1. I'd like to create another addon for WoW Forever
+
+2. Okay, so this one I want to help manage my poisons. I want to be able to select which poisons go on which weapons (Aka Main Hand > Instant Poison V, Off Hand  > Deadly Poison 4) and then to click an icon to apply them one at a time. I also want it to check if I have those poisons in my bags and if not, then open the Poison tradeskill menu and craft the poison
+
+3. The repo name is Poison-Manager
