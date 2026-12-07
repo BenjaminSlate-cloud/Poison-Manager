@@ -9,6 +9,7 @@ only = { "1" }
 -- Globals the addon creates
 globals = {
     "PoisonManagerDB",
+    "PoisonManager",        -- PoisonManager.Run() is called by the action bar macro
     "SLASH_POISONMANAGER1", "SLASH_POISONMANAGER2", "SlashCmdList",
 }
 
@@ -17,14 +18,15 @@ read_globals = {
     -- Lua helpers WoW adds
     "strtrim", "tinsert",
     -- namespaces
-    "C_Item", "C_Spell", "C_Timer",
+    "C_Item", "C_Spell", "C_Timer", "C_TradeSkillUI",
     -- functions
-    "CreateFrame", "GetTime", "InCombatLockdown", "IsShiftKeyDown", "UnitClass",
+    "CreateFrame", "GetCursorPosition", "GetTime", "InCombatLockdown", "UnitClass",
     "GetInventoryItemID", "GetWeaponEnchantInfo", "GetSpellInfo",
     "GetItemCount", "GetItemIcon", "GetItemInfo", "GetItemInfoInstant",
     "GetTradeSkillLine", "GetNumTradeSkills", "GetTradeSkillInfo", "GetTradeSkillItemLink",
     "GetTradeSkillNumReagents", "GetTradeSkillReagentInfo", "ExpandTradeSkillSubClass",
     "DoTradeSkill", "CloseTradeSkill",
+    "CreateMacro", "EditMacro", "GetMacroBody", "GetMacroIndexByName", "GetMacroInfo", "PickupMacro",
     -- frames and tables
-    "GameTooltip", "UIParent", "UISpecialFrames",
+    "GameTooltip", "Minimap", "UIParent", "UISpecialFrames",
 }

@@ -6,3 +6,21 @@ Poison Manager - prompts used to build this addon with Claude
 2. Okay, so this one I want to help manage my poisons. I want to be able to select which poisons go on which weapons (Aka Main Hand > Instant Poison V, Off Hand  > Deadly Poison 4) and then to click an icon to apply them one at a time. I also want it to check if I have those poisons in my bags and if not, then open the Poison tradeskill menu and craft the poison
 
 3. The repo name is Poison-Manager
+
+4. Currently both the craft click and the apply poison functions do not work. Also remove the MH/OH text from the icon. Also create a minimap icon
+
+5. Okay a few QoL things here. I can only craft 1 poison at a time (by design) so remove the setting for how many to craft. 2, the refresh automation setting is unnecessary because I dont believe thats possible for the addon to do anyways. 3, i'd like to be able to assign a keybind to this function so that I can macro it and put it on my actionbars
+
+6. Id also like to remove the chat spam, hide it behind a debug command that I can toggle on if I want to troubleshoot but is normally hidden
+
+7. The keybind macro doesn't work. Additionally I dont like how the button switches icons constantly
+
+8. Okay that works now. Last thing I want is to not lock the poison functionality when there are poisons already applied. I always want to be able to refresh them as long as I have poisons in bag
+
+9. Okay, I like that it runs solely through the macro. Do I need to have the icon existing or can we remove that completely without losing functionality?
+
+10. Strip it out
+
+11. Okay this all looks good, can we do a pass on all of the formatting of the syntax used in hte addon. I want to make sure capitalzation and wording is correct when using the addon
+
+12. Remove the right click functionallity from the minimap button

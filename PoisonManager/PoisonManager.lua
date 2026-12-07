@@ -1,14 +1,14 @@
 -- Poison Manager (WoW Forever)
--- One icon: each click puts the next poison on the next weapon that needs it.
--- If that poison isn't in your bags, the click opens Poisons and the next
--- click crafts a batch.  Event-driven, no always-on OnUpdate.
+-- One action bar macro (PoisonMgr): each press puts the next poison on the
+-- weapon that needs it (or refreshes the one with least time left).  If that
+-- poison isn't in your bags, the press opens Poisons and the next press crafts
+-- one.  Event-driven, no always-on OnUpdate.
 
 local ADDON = ...
 
 local SLOTS      = { "mh", "oh" }
 local SLOT_ID    = { mh = 16, oh = 17 }
 local SLOT_LABEL = { mh = "Main Hand", oh = "Off Hand" }
-local SLOT_SHORT = { mh = "MH", oh = "OH" }
 local POISONS_SPELL = 2842          -- the Poisons tradeskill
 local PENDING_TIME  = 5             -- seconds a slot is skipped after a click applies to it
 local DEFAULT_ICON  = "Interface\\Icons\\Ability_Poisons"
@@ -16,11 +16,9 @@ local DEFAULT_ICON  = "Interface\\Icons\\Ability_Poisons"
 local DEFAULTS = {
     mh = 8927,          -- Instant Poison V
     oh = 8985,          -- Deadly Poison IV
-    refresh = 5,        -- minutes left before a poison counts as "needs refreshing"
-    batch = 5,          -- how many to craft per craft click
-    autoClose = true,   -- close the Poisons window when the batch finishes
-    shown = true,
-    locked = false,
+    autoClose = true,   -- close the Poisons window after crafting
+    angle = 200,        -- minimap button position (degrees)
+    hideMinimap = false,
     debug = false,
 }
 
@@ -53,7 +51,7 @@ local GetTime, InCombatLockdown = GetTime, InCombatLockdown
 
 local function Print(...) print("|cff66dd66Poison Manager:|r", ...) end
 local function Debug(...)
-    if DB and DB.debug then print("|cff88ccffPoisonMgr debug:|r", ...) end
+    if DB and DB.debug then print("|cff88ccffPoison Manager (debug):|r", ...) end
 end
 
 local function SpellName(id)
@@ -72,7 +70,7 @@ local function ItemName(id)
     local name = ItemInfo(id)
     if name then return name end
     if C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
-    return BY_ID[id] and BY_ID[id].name or ("item " .. id)
+    return BY_ID[id] and BY_ID[id].name or ("Item " .. id)
 end
 
 local function ItemIcon(id)
@@ -100,6 +98,7 @@ end
 -- Weapon state
 ---------------------------------------------------------------------------
 local pending = { mh = 0, oh = 0 }   -- slot -> time until which it's skipped
+local pendingLeft = { mh = 0, oh = 0 } -- seconds left on the slot when we clicked
 
 -- returns: equipped weapon?, has a temporary enchant?, seconds left
 local function SlotState(key)
@@ -115,79 +114,108 @@ local function NeedsPoison(key)
     local equipped, has, left = SlotState(key)
     if not equipped then return false end
     if pending[key] > GetTime() then return false end
-    return (not has) or left < DB.refresh * 60
+    return not has
 end
 
 local function FormatLeft(sec)
-    if sec >= 60 then return math.floor(sec / 60) .. "m" end
-    return math.floor(sec) .. "s"
+    if sec >= 60 then return math.floor(sec / 60) .. " min" end
+    return math.floor(sec) .. " sec"
 end
 
 ---------------------------------------------------------------------------
 -- Tradeskill (Poisons window)
 ---------------------------------------------------------------------------
 local tradeOpen = false
+local problem                       -- last reason a craft click couldn't craft (shown in tooltip)
 local craft = { left = 0, name = nil, weOpened = false }
 
-local function PoisonsOpen()
-    return tradeOpen and GetTradeSkillLine and GetTradeSkillLine() == POISONS_NAME
+local TS = C_TradeSkillUI
+local legacyTS = GetNumTradeSkills and GetTradeSkillInfo and DoTradeSkill and true
+
+local function TradeLine()
+    if GetTradeSkillLine then return GetTradeSkillLine() end
+    if TS and TS.GetBaseProfessionInfo then
+        local info = TS.GetBaseProfessionInfo()
+        return info and info.professionName
+    end
 end
 
--- index and number craftable of the recipe that makes itemID
+local function PoisonsOpen()
+    if not tradeOpen then return false end
+    local line = TradeLine()
+    return line == nil or line == POISONS_NAME
+end
+
+-- recipe handle and number craftable for the recipe that makes itemID
 local function FindRecipe(itemID)
-    if not GetNumTradeSkills then return nil end
-    if ExpandTradeSkillSubClass then ExpandTradeSkillSubClass(0) end
     local name = ItemName(itemID)
-    for i = 1, GetNumTradeSkills() do
-        local rName, kind, avail = GetTradeSkillInfo(i)
-        if kind ~= "header" then
-            local link = GetTradeSkillItemLink and GetTradeSkillItemLink(i)
-            local made = link and tonumber(link:match("item:(%d+)"))
-            if made == itemID or rName == name then return i, avail or 0 end
+    if legacyTS then
+        if ExpandTradeSkillSubClass then ExpandTradeSkillSubClass(0) end
+        for i = 1, GetNumTradeSkills() do
+            local rName, kind, avail = GetTradeSkillInfo(i)
+            if kind ~= "header" then
+                local link = GetTradeSkillItemLink and GetTradeSkillItemLink(i)
+                local made = link and tonumber(link:match("item:(%d+)"))
+                if made == itemID or rName == name then return i, avail or 0 end
+            end
+        end
+    elseif TS and TS.GetAllRecipeIDs then
+        for _, rid in ipairs(TS.GetAllRecipeIDs() or {}) do
+            local info = TS.GetRecipeInfo(rid)
+            if info and info.name == name then return rid, info.numAvailable or 0 end
         end
     end
+    Debug("Recipe not found. Classic crafting API: " .. (legacyTS and "yes" or "no") ..
+        ", C_TradeSkillUI: " .. (TS and "yes" or "no") .. ".")
 end
 
 local function ReportMissingReagents(index, itemID)
     local missing = {}
-    for r = 1, (GetTradeSkillNumReagents(index) or 0) do
-        local rName, _, need, have = GetTradeSkillReagentInfo(index, r)
-        if rName and need and (have or 0) < need then
-            missing[#missing + 1] = string.format("%s (%d/%d)", rName, have or 0, need)
+    if legacyTS and GetTradeSkillNumReagents then
+        for r = 1, (GetTradeSkillNumReagents(index) or 0) do
+            local rName, _, need, have = GetTradeSkillReagentInfo(index, r)
+            if rName and need and (have or 0) < need then
+                missing[#missing + 1] = string.format("%s (%d/%d)", rName, have or 0, need)
+            end
         end
     end
-    Print("Not enough reagents for " .. ItemName(itemID) .. ": " ..
-        (#missing > 0 and table.concat(missing, ", ") or "check the Poisons window"))
+    problem = "Not enough reagents for " .. ItemName(itemID) .. ": " ..
+        (#missing > 0 and (table.concat(missing, ", ") .. ".") or "check the Poisons window.")
+    Debug(problem)
 end
 
 local function CraftPoison(itemID)
     local index, avail = FindRecipe(itemID)
     if not index then
-        Print("Couldn't find " .. ItemName(itemID) .. " in Poisons. You may not know it yet, " ..
-            "or a search/filter in the Poisons window is hiding it.")
+        problem = "Couldn't find " .. ItemName(itemID) .. " in Poisons. You may not know it yet, " ..
+            "or a search or filter in the Poisons window is hiding it."
+        Debug(problem)
         return
     end
     if avail < 1 then ReportMissingReagents(index, itemID) return end
-    local n = math.min(DB.batch, avail)
+    local n = 1                                  -- one per click
     craft.left, craft.name = n, ItemName(itemID)
-    Print(string.format("Crafting %d x %s. Click again when it's done to apply.", n, craft.name))
-    DoTradeSkill(index, n)
+    problem = nil
+    Debug("Crafting " .. craft.name .. " (" .. (legacyTS and "DoTradeSkill" or "C_TradeSkillUI.CraftRecipe") ..
+        ", recipe " .. index .. ").")
+    if legacyTS then DoTradeSkill(index, n) else TS.CraftRecipe(index, n) end
 end
 
 ---------------------------------------------------------------------------
 -- Deciding the next click
 ---------------------------------------------------------------------------
 -- { kind = "apply"|"open"|"craft"|"none", key = slot, id = itemID }
-local function NextAction(force)
+local function NextAction()
     local key
-    for _, k in ipairs(SLOTS) do
+    for _, k in ipairs(SLOTS) do       -- a weapon with no poison comes first (crafts if needed)
         if NeedsPoison(k) then key = k break end
     end
-    if not key and force then          -- shift-click: refresh the one with least time left
-        local best
+    if not key then                    -- both poisoned: refresh the one with least time left,
+        local best                     -- as long as its poison is in your bags
         for _, k in ipairs(SLOTS) do
             local equipped, _, left = SlotState(k)
-            if DB[k] and equipped and pending[k] <= GetTime() and (not best or left < best) then
+            if DB[k] and equipped and pending[k] <= GetTime() and ItemCount(DB[k]) > 0
+                and (not best or left < best) then
                 key, best = k, left
             end
         end
@@ -201,156 +229,192 @@ local function NextAction(force)
 end
 
 ---------------------------------------------------------------------------
--- The icon (secure button)
+-- The action bar macro
+-- The addon rewrites the PoisonMgr macro's text (out of combat) so the macro
+-- always does the next step: /use the poison on a weapon, /cast Poisons, or
+-- craft one.  Every version ends with /run PoisonManager.Run() for bookkeeping.
 ---------------------------------------------------------------------------
-local button, current
-local OpenPicker, ToggleConfig      -- defined further down
+local current                        -- what the macro does next (from NextAction)
+local OpenPicker, ToggleConfig, PickupPoisonMacro   -- defined further down
+local MACRO_NAME = "PoisonMgr"
 
-local function UpdateLook()
-    if not button then return end
-    local a = current or { kind = "none" }
-    local id = a.id or DB.mh or DB.oh
-    button.icon:SetTexture(ItemIcon(id))
-    button.icon:SetDesaturated(a.kind == "none")
-    button.count:SetText(a.id and ItemCount(a.id) or "")
-    local mark = { open = "|cffffd100Open|r", craft = "|cffffd100Craft|r" }
-    button.state:SetText(mark[a.kind] or "")
-    local parts = {}
-    for _, k in ipairs(SLOTS) do
-        if DB[k] then
-            local equipped, has, left = SlotState(k)
-            if equipped then
-                local color = (not has) and "ff4444" or (left < DB.refresh * 60 and "ffd100" or "66dd66")
-                parts[#parts + 1] = string.format("|cff%s%s %s|r", color, SLOT_SHORT[k],
-                    has and FormatLeft(left) or "--")
-            end
-        end
+local function MacroBody(a)
+    local run = "/run PoisonManager.Run()"
+    if a.kind == "apply" then
+        return "/use item:" .. a.id .. "\n/use " .. SLOT_ID[a.key] .. "\n" .. run
+    elseif a.kind == "open" then
+        return "/cast " .. POISONS_NAME .. "\n" .. run
     end
-    button.timers:SetText(table.concat(parts, "  "))
+    return run
 end
 
--- Sets what the next left-click will do.  Only possible out of combat;
--- in combat the button keeps whatever was set last.
-local function Recompute(force)
-    if not button or not DB then return end
-    if InCombatLockdown() then UpdateLook() return end   -- keep the plan the button already has
-    current = NextAction(force)
+local function SyncMacro()
+    if InCombatLockdown() or not current or not GetMacroIndexByName then return end
+    local index = GetMacroIndexByName(MACRO_NAME)
+    if not index or index == 0 then return end
+    local body = MacroBody(current)
+    if GetMacroBody and GetMacroBody(index) == body then return end
+    local _, icon = GetMacroInfo(index)
+    EditMacro(index, MACRO_NAME, icon, body)
+    Debug("Macro updated: " .. (body:gsub("\n", " | ")))
+end
+
+-- Works out the next step and updates the macro.  Macros can't be changed in
+-- combat, so in combat the macro keeps the step it had when combat started.
+local function Recompute()
+    if not DB or InCombatLockdown() then return end
+    current = NextAction()
+    SyncMacro()
+end
+
+-- Runs at the end of the macro, after its /use or /cast lines.
+local function AfterRun()
     local a = current
     if a.kind == "apply" then
-        button:SetAttribute("type", "macro")
-        button:SetAttribute("macrotext", "/use item:" .. a.id .. "\n/use " .. SLOT_ID[a.key])
+        pending[a.key] = GetTime() + PENDING_TIME
+        pendingLeft[a.key] = select(3, SlotState(a.key))
+        Debug("Applying " .. ItemName(a.id) .. " to " .. SLOT_LABEL[a.key] .. ".")
     elseif a.kind == "open" then
-        button:SetAttribute("type", "spell")
-        button:SetAttribute("spell", POISONS_NAME)
-    else
-        button:SetAttribute("type", "none")       -- craft runs in PostClick
+        craft.weOpened = true
+        Debug("No " .. ItemName(a.id) .. " in your bags. Opening " .. POISONS_NAME .. "; press again to craft.")
+    elseif a.kind == "craft" and not InCombatLockdown() then
+        CraftPoison(a.id)
+    elseif a.kind == "none" then
+        Debug("Nothing to do: both weapons are poisoned and there's no poison in your bags to refresh with.")
     end
-    UpdateLook()
+    if C_Timer then C_Timer.After(0.2, function() Recompute() end) end
 end
 
-local function ShowTooltip(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Poison Manager")
+PoisonManager = { Run = function() if DB and current then AfterRun() end end }
+
+local function ShowStatus(tt)
+    tt:AddLine("Poison Manager")
     for _, k in ipairs(SLOTS) do
         local equipped, has, left = SlotState(k)
         local status
-        if not DB[k] then status = "|cff888888not set|r"
-        elseif not equipped then status = "|cff888888no weapon|r"
+        if not DB[k] then status = "|cff888888Not set|r"
+        elseif not equipped then status = "|cff888888No weapon|r"
         elseif has then status = FormatLeft(left) .. " left"
-        else status = "|cffff4444no poison|r" end
-        GameTooltip:AddDoubleLine(SLOT_LABEL[k] .. ": " .. ItemName(DB[k]),
+        else status = "|cffff4444No poison|r" end
+        tt:AddDoubleLine(SLOT_LABEL[k] .. ": " .. ItemName(DB[k]),
             status .. (DB[k] and ("  (" .. ItemCount(DB[k]) .. " in bags)") or ""), 1, 1, 1, 1, 1, 1)
     end
     local a = current or { kind = "none" }
     local nextText = {
         apply = a.id and ("Apply " .. ItemName(a.id) .. " to " .. SLOT_LABEL[a.key]),
-        open  = a.id and ("None in bags: open " .. POISONS_NAME .. " to craft " .. ItemName(a.id)),
+        open  = a.id and ("Open " .. POISONS_NAME .. " to craft " .. ItemName(a.id) .. " (none in bags)"),
         craft = a.id and ("Craft " .. ItemName(a.id)),
-        none  = "Both weapons are poisoned",
+        none  = "Nothing (no poison in your bags to refresh with)",
     }
-    GameTooltip:AddLine(" ")
-    GameTooltip:AddLine("Click: " .. (nextText[a.kind] or "nothing"), 0.4, 0.87, 0.4, true)
-    GameTooltip:AddLine("Shift-click: refresh the poison with least time left", 0.7, 0.7, 0.7)
-    GameTooltip:AddLine("Right-click: choose poisons", 0.7, 0.7, 0.7)
-    if not DB.locked then GameTooltip:AddLine("Drag to move", 0.7, 0.7, 0.7) end
+    tt:AddLine(" ")
+    tt:AddLine("Next press: " .. (nextText[a.kind] or "Nothing"), 0.4, 0.87, 0.4, true)
+    if problem and a.kind == "craft" then tt:AddLine(problem, 1, 0.3, 0.3, true) end
     if a.kind == "apply" and a.replace then
-        GameTooltip:AddLine("If the game asks to replace the current poison, click Yes.", 1, 0.82, 0, true)
+        tt:AddLine("If the game asks to replace the current poison, click Yes.", 1, 0.82, 0, true)
     end
-    GameTooltip:Show()
 end
 
-local function CreateButton()
-    local b = CreateFrame("Button", "PoisonManagerButton", UIParent, "SecureActionButtonTemplate")
-    b:SetSize(40, 40)
-    b:SetPoint(DB.point or "CENTER", UIParent, DB.relPoint or "CENTER", DB.x or 0, DB.y or -150)
-    b:SetMovable(true)
-    b:SetClampedToScreen(true)
-    b:RegisterForClicks("AnyUp")
-    b:RegisterForDrag("LeftButton")
-    b:SetAttribute("*type2", "none")           -- right-click never casts anything
+---------------------------------------------------------------------------
+-- Minimap button (no libraries)
+---------------------------------------------------------------------------
+local mini
 
-    b.icon = b:CreateTexture(nil, "ARTWORK")
-    b.icon:SetAllPoints()
-    b.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
-    b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-    b:SetPushedTexture("Interface\\Buttons\\UI-Quickslot-Depress")
-
-    b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
-    b.count:SetPoint("BOTTOMRIGHT", -2, 2)
-    b.state = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    b.state:SetPoint("TOP", 0, -2)
-    b.timers = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    b.timers:SetPoint("TOP", b, "BOTTOM", 0, -2)
-
-    b:SetScript("PreClick", function(self, mouse)
-        if mouse == "LeftButton" and not InCombatLockdown() then
-            Recompute(IsShiftKeyDown())
-        end
-    end)
-    b:SetScript("PostClick", function(self, mouse)
-        if mouse == "RightButton" then ToggleConfig() return end
-        local a = current
-        if not a then return end
-        if a.kind == "apply" then
-            pending[a.key] = GetTime() + PENDING_TIME
-            Debug("applying", ItemName(a.id), "to", a.key)
-        elseif a.kind == "open" then
-            craft.weOpened = true
-            Print("No " .. ItemName(a.id) .. " in your bags. Opening " .. POISONS_NAME ..
-                ", click again to craft.")
-        elseif a.kind == "craft" and not InCombatLockdown() then
-            CraftPoison(a.id)
-        elseif a.kind == "none" then
-            Print("Both weapons are poisoned. Shift-click to refresh anyway.")
-        end
-        if C_Timer then C_Timer.After(0.2, function() Recompute() end) end
-    end)
-    b:SetScript("OnDragStart", function(self)
-        if not DB.locked and not InCombatLockdown() then self:StartMoving() end
-    end)
-    b:SetScript("OnDragStop", function(self)
-        self:StopMovingOrSizing()
-        local point, _, relPoint, x, y = self:GetPoint()
-        DB.point, DB.relPoint, DB.x, DB.y = point, relPoint, x, y
-    end)
-    b:SetScript("OnEnter", ShowTooltip)
-    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    button = b
+local function PositionMini()
+    local r = math.rad(DB.angle)
+    local radius = (Minimap:GetWidth() / 2) + 5
+    mini:ClearAllPoints()
+    mini:SetPoint("CENTER", Minimap, "CENTER", math.cos(r) * radius, math.sin(r) * radius)
 end
 
-local function SetShown(show)
-    DB.shown = show
-    if InCombatLockdown() then
-        Print("Can't show or hide the icon in combat, try again after.")
-        return
-    end
-    if show then button:Show() else button:Hide() end
+local function DragMini()
+    local mx, my = Minimap:GetCenter()
+    local cx, cy = GetCursorPosition()
+    local scale = Minimap:GetEffectiveScale()
+    DB.angle = math.deg(math.atan2(cy / scale - my, cx / scale - mx))
+    PositionMini()
+end
+
+local function CreateMinimapButton()
+    mini = CreateFrame("Button", "PoisonManagerMinimapButton", Minimap)
+    mini:SetSize(31, 31)
+    mini:SetFrameStrata("MEDIUM")
+    mini:SetFrameLevel(8)
+    mini:RegisterForClicks("LeftButtonUp")
+    mini:RegisterForDrag("LeftButton")
+    mini:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+
+    local bg = mini:CreateTexture(nil, "BACKGROUND")
+    bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+    bg:SetSize(20, 20)
+    bg:SetPoint("CENTER")
+
+    local icon = mini:CreateTexture(nil, "ARTWORK")
+    icon:SetTexture(DEFAULT_ICON)
+    icon:SetSize(20, 20)
+    icon:SetPoint("CENTER")
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    local mask = mini:CreateMaskTexture()
+    mask:SetTexture("Interface\\CharacterFrame\\TempPortraitAlphaMask",
+        "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    mask:SetAllPoints(icon)
+    icon:AddMaskTexture(mask)
+
+    local border = mini:CreateTexture(nil, "OVERLAY")
+    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    border:SetSize(53, 53)
+    border:SetPoint("TOPLEFT")
+
+    mini:SetScript("OnClick", function() ToggleConfig() end)
+    mini:SetScript("OnDragStart", function(self) self:SetScript("OnUpdate", DragMini) end)
+    mini:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+    mini:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        ShowStatus(GameTooltip)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Left-click: Open settings", 0.7, 0.7, 0.7)
+        GameTooltip:AddLine("Drag: Move this button", 0.7, 0.7, 0.7)
+        GameTooltip:Show()
+    end)
+    mini:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    PositionMini()
+    if DB.hideMinimap then mini:Hide() end
+end
+
+local function SetMinimapShown(show)
+    DB.hideMinimap = not show
+    if not mini then return end
+    if show then mini:Show() else mini:Hide() end
 end
 
 ---------------------------------------------------------------------------
 -- Settings window and poison picker
 ---------------------------------------------------------------------------
 local config, picker
+
+-- Creates (or updates) the per-character PoisonMgr macro and puts
+-- it on the cursor so it can be dropped on an action bar.
+function PickupPoisonMacro()
+    if InCombatLockdown() then Print("Can't create the macro in combat. Try again after combat.") return end
+    Recompute()
+    local body = MacroBody(current or { kind = "none" })
+    local index = GetMacroIndexByName(MACRO_NAME)
+    if index and index > 0 then
+        local _, icon = GetMacroInfo(index)
+        EditMacro(index, MACRO_NAME, icon, body)
+    else
+        local ok, made = pcall(CreateMacro, MACRO_NAME, "Ability_Poisons", body, true)
+        if not ok or not made then
+            ok, made = pcall(CreateMacro, MACRO_NAME, "INV_MISC_QUESTIONMARK", body, true)
+        end
+        if not ok or not made then
+            Print("Couldn't create the macro. Your character-specific macro slots may be full.")
+            return
+        end
+        index = made
+    end
+    PickupMacro(index)
+    Debug("The " .. MACRO_NAME .. " macro is on your cursor.")
+end
 
 local function MakeFrame(name, w, h, title)
     local ok, f = pcall(CreateFrame, "Frame", name, UIParent, "BasicFrameTemplateWithInset")
@@ -377,30 +441,6 @@ local function MakeFrame(name, w, h, title)
     return f
 end
 
-local function Stepper(parent, label, y, get, set, min, max, suffix)
-    local text = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    text:SetPoint("TOPLEFT", 16, y)
-    text:SetText(label)
-    local value = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    value:SetPoint("TOPRIGHT", -46, y)
-    local function Show() value:SetText(get() .. (suffix or "")) end
-    local function Btn(txt, delta, x)
-        local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-        b:SetSize(22, 20)
-        b:SetPoint("TOPRIGHT", x, y + 3)
-        b:SetText(txt)
-        b:SetScript("OnClick", function()
-            set(math.max(min, math.min(max, get() + delta)))
-            Show()
-            Recompute()
-        end)
-    end
-    Btn("-", -1, -102)
-    Btn("+", 1, -18)
-    Show()
-    return Show
-end
-
 local function Check(parent, label, y, get, set)
     local c = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
     c:SetPoint("TOPLEFT", 12, y)
@@ -418,7 +458,7 @@ local function Check(parent, label, y, get, set)
 end
 
 local function BuildConfig()
-    config = MakeFrame("PoisonManagerConfig", 300, 270, "Poison Manager")
+    config = MakeFrame("PoisonManagerConfig", 300, 250, "Poison Manager")
     config:SetPoint("CENTER")
     tinsert(UISpecialFrames, "PoisonManagerConfig")
     config.slotButtons = {}
@@ -441,27 +481,29 @@ local function BuildConfig()
     end
 
     y = y - 6
-    local refreshShow = Stepper(config, "Refresh under", y,
-        function() return DB.refresh end, function(v) DB.refresh = v end, 0, 30, " min")
-    y = y - 30
-    local batchShow = Stepper(config, "Craft per click", y,
-        function() return DB.batch end, function(v) DB.batch = v end, 1, 20)
-    y = y - 30
     local checks = {
-        Check(config, "Show icon", y, function() return DB.shown end, SetShown),
-        Check(config, "Lock icon position", y - 26,
-            function() return DB.locked end, function(v) DB.locked = v end),
-        Check(config, "Close Poisons window after crafting", y - 52,
+        Check(config, "Close the Poisons window after crafting", y,
             function() return DB.autoClose end, function(v) DB.autoClose = v end),
+        Check(config, "Show minimap button", y - 26,
+            function() return not DB.hideMinimap end, SetMinimapShown),
     }
+
+    local mb = CreateFrame("Button", nil, config, "UIPanelButtonTemplate")
+    mb:SetSize(180, 24)
+    mb:SetPoint("TOP", 0, y - 62)
+    mb:SetText("Get Action Bar Macro")
+    mb:SetScript("OnClick", PickupPoisonMacro)
+    local hint = config:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("TOP", mb, "BOTTOM", 0, -6)
+    hint:SetWidth(260)
+    hint:SetText("Puts the PoisonMgr macro on your cursor. Drop it on an action bar " ..
+        "and bind a key to that slot.")
 
     config.Refresh = function()
         for k, b in pairs(config.slotButtons) do
             b:SetText(ItemName(DB[k]))
             b.iconTex:SetTexture(DB[k] and ItemIcon(DB[k]) or nil)
         end
-        refreshShow()
-        batchShow()
         for _, c in ipairs(checks) do c.Refresh() end
     end
     config:SetScript("OnShow", config.Refresh)
@@ -477,7 +519,7 @@ end
 local ROW = 20
 function OpenPicker(key, anchor)
     if not picker then
-        picker = MakeFrame("PoisonManagerPicker", 250, (#POISONS + 1) * ROW + 40, "Choose poison")
+        picker = MakeFrame("PoisonManagerPicker", 250, (#POISONS + 1) * ROW + 40, "Choose Poison")
         picker.rows = {}
         local function Row(i, id)
             local r = CreateFrame("Button", nil, picker)
@@ -548,19 +590,24 @@ end
 local function PrintStatus()
     for _, k in ipairs(SLOTS) do
         local equipped, has, left = SlotState(k)
-        Print(string.format("%s: %s (%d in bags) - %s", SLOT_LABEL[k], ItemName(DB[k]), ItemCount(DB[k]),
-            not equipped and "no weapon" or (has and (FormatLeft(left) .. " left") or "no poison")))
+        local state
+        if not DB[k] then state = "no poison chosen"
+        elseif not equipped then state = "no weapon equipped"
+        elseif has then state = FormatLeft(left) .. " left"
+        else state = "no poison applied" end
+        local bags = DB[k] and string.format(" (%d in bags)", ItemCount(DB[k])) or ""
+        Print(string.format("%s: %s%s, %s.", SLOT_LABEL[k], ItemName(DB[k]), bags, state))
     end
 end
 
 local function Help()
-    Print("commands (/poison or /pmgr):")
-    print("  /poison - open settings (or right-click the icon)")
-    print("  /poison mh <poison>, /poison oh <poison> - e.g. /poison mh instant 5, /poison oh deadly 4, /poison oh none")
-    print("  /poison status - what's on each weapon")
-    print("  /poison show | hide | lock | unlock | reset (moves the icon back to the middle)")
-    print("  /poison debug - toggle debug messages")
-    print("  Keybind: make a macro with /click PoisonManagerButton")
+    Print("Commands (/poison or /pmgr):")
+    print("  /poison - Open settings (or left-click the minimap button)")
+    print("  /poison mh <poison> or /poison oh <poison> - Choose a weapon's poison, e.g. /poison mh instant 5, /poison oh deadly 4, /poison oh none")
+    print("  /poison status - Show each weapon's poison, time left and bag count")
+    print("  /poison macro - Put the PoisonMgr macro on your cursor")
+    print("  /poison minimap - Show or hide the minimap button")
+    print("  /poison debug - Turn troubleshooting messages on or off (off by default)")
 end
 
 SLASH_POISONMANAGER1 = "/poison"
@@ -571,27 +618,22 @@ SlashCmdList.POISONMANAGER = function(msg)
     cmd = cmd:lower()
     if cmd == "" or cmd == "config" then ToggleConfig()
     elseif cmd == "mh" or cmd == "oh" then
-        if rest:lower() == "none" then SetPoison(cmd, nil) Print(SLOT_LABEL[cmd] .. ": None") return end
+        if rest:lower() == "none" then SetPoison(cmd, nil) Print(SLOT_LABEL[cmd] .. " poison cleared.") return end
         local id = MatchPoison(rest)
         if id then
             SetPoison(cmd, id)
-            Print(SLOT_LABEL[cmd] .. ": " .. ItemName(id))
+            Print(SLOT_LABEL[cmd] .. " poison set to " .. ItemName(id) .. ".")
         else
-            Print("Didn't recognise \"" .. rest .. "\". Try e.g. \"instant 5\" or \"Deadly Poison IV\".")
+            Print("Didn't recognize \"" .. rest .. "\". Try something like \"instant 5\" or \"Deadly Poison IV\".")
         end
     elseif cmd == "status" then PrintStatus()
-    elseif cmd == "show" then SetShown(true)
-    elseif cmd == "hide" then SetShown(false)
-    elseif cmd == "lock" then DB.locked = true Print("Icon locked.")
-    elseif cmd == "unlock" then DB.locked = false Print("Icon unlocked, drag to move.")
-    elseif cmd == "reset" then
-        if InCombatLockdown() then Print("Not in combat.") return end
-        DB.point, DB.relPoint, DB.x, DB.y = nil, nil, nil, nil
-        button:ClearAllPoints()
-        button:SetPoint("CENTER", UIParent, "CENTER", 0, -150)
+    elseif cmd == "macro" then PickupPoisonMacro()
+    elseif cmd == "minimap" then
+        SetMinimapShown(DB.hideMinimap)
+        Print("Minimap button " .. (DB.hideMinimap and "hidden." or "shown."))
     elseif cmd == "debug" then
         DB.debug = not DB.debug
-        Print("debug " .. (DB.debug and "on" or "off"))
+        Print("Debug messages " .. (DB.debug and "on." or "off."))
     else Help() end
 end
 
@@ -614,10 +656,10 @@ ev:SetScript("OnEvent", function(self, event, arg1, _, arg3)
         PoisonManagerDB = PoisonManagerDB or {}
         DB = PoisonManagerDB
         for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = v end end
+        DB.shown, DB.locked, DB.point, DB.relPoint, DB.x, DB.y = nil   -- old icon settings (v1.1 tests)
         local _, class = UnitClass("player")
         if class ~= "ROGUE" then return end         -- nothing to do for other classes
-        CreateButton()
-        if not DB.shown then button:Hide() end
+        CreateMinimapButton()
         for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "BAG_UPDATE_DELAYED", "BAG_UPDATE",
             "UNIT_INVENTORY_CHANGED", "PLAYER_EQUIPMENT_CHANGED", "PLAYER_REGEN_ENABLED",
             "TRADE_SKILL_SHOW", "TRADE_SKILL_CLOSE", "TRADE_SKILL_UPDATE",
@@ -630,7 +672,7 @@ ev:SetScript("OnEvent", function(self, event, arg1, _, arg3)
 
     if event == "TRADE_SKILL_SHOW" then tradeOpen = true
     elseif event == "TRADE_SKILL_CLOSE" then
-        tradeOpen, craft.weOpened, craft.left = false, false, 0
+        tradeOpen, craft.weOpened, craft.left, problem = false, false, 0, nil
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         if not BY_ID[arg1] then return end
         if config and config:IsShown() then config.Refresh() end
@@ -638,14 +680,14 @@ ev:SetScript("OnEvent", function(self, event, arg1, _, arg3)
         if arg1 ~= "player" then return end
         for _, k in ipairs(SLOTS) do           -- poison landed: stop skipping that slot
             local _, has, left = SlotState(k)
-            if has and left > DB.refresh * 60 then pending[k] = 0 end
+            if has and left > pendingLeft[k] + 5 then pending[k], pendingLeft[k] = 0, left end
         end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" or event == "UNIT_SPELLCAST_INTERRUPTED" then
         if arg1 ~= "player" or craft.left <= 0 then return end
         if SpellName(arg3) ~= craft.name then return end
         craft.left = (event == "UNIT_SPELLCAST_SUCCEEDED") and craft.left - 1 or 0
         if craft.left <= 0 and event == "UNIT_SPELLCAST_SUCCEEDED" then
-            Print("Done crafting " .. craft.name .. ".")
+            Debug("Done crafting " .. craft.name .. ".")
             if DB.autoClose and craft.weOpened and CloseTradeSkill then CloseTradeSkill() end
         end
     end
